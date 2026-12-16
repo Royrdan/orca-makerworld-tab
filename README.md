@@ -9,6 +9,7 @@ Browse [MakerWorld](https://makerworld.com) inside OrcaSlicer, the way Bambu Stu
 - **Your account:** your collections, liked models and download history
 - **Save to your collections:** a Collect button on every model card and on the model details page; tick one or more of your MakerWorld collections (or make a new one) and save
 - **Model details:** gallery, designer, description, stats, tags, licence, and every print profile (plates, print time, filament)
+- **Reviews and comments** at the bottom of each model page: star ratings, photos (click to enlarge), the print profile used and replies, with Load more
 - **One-click open:** pick a print profile and it downloads into OrcaSlicer's own downloads folder and opens in your running OrcaSlicer window
 - Infinite scroll, progress pop-ups and readable errors
 

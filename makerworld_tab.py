@@ -3,9 +3,9 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "MakerWorld Tab"
-# description = "Browse MakerWorld (home feeds, categories, contests, curated collections, search with sort and filters, designers, your collections, likes and downloads) in its own tab, save any model to your own collections, and open a model's 3MF in OrcaSlicer."
+# description = "Browse MakerWorld (home feeds, categories, contests, curated collections, search with sort and filters, designers, your collections, likes and downloads) in its own tab, save any model to your own collections, read its reviews and comments, and open a model's 3MF in OrcaSlicer."
 # author = "Royrdan"
-# version = "0.3.0"
+# version = "0.4.0"
 # ///
 """MakerWorld Tab.
 
@@ -36,6 +36,11 @@ Bearer token - the same calls on makerworld.com/api/v1/ need a browser CSRF cook
   GET  my/design/favoriteslist?designId=N        -> {designId, favoritesIds: [ids] | null}
   PUT  my/design/favoriteslist {designId, favoritesIds}  sets the full list of collections holding the model
   POST my/favorites {title, status, description, cover, tags, setAsDefault} -> {id, favorites}
+
+Reviews (verified 2026-12-16, no sign-in needed): makerworld.com/api/v1/comment-service/commentandrating
+  ?designId&offset&limit[&type=2 print reviews | 1 comments] -> {total, commentCount, ratingCount,
+  hits[{type 2: ratingItem{creator, score, content, images, instInfo.title, successPrinted, instRatingReply} |
+        type 1: comment{user, content, images, commentReply}}]}
 """
 import html as htmllib
 import json
@@ -55,7 +60,7 @@ from html.parser import HTMLParser
 
 import orca
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 DATA_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "OrcaSlicer")
 COOKIE_DB = os.path.join(DATA_DIR, "cache", "cloud_cookies.db")
 FALLBACK_DL_DIR = os.path.join(DATA_DIR, "makerworld_downloads")
@@ -368,6 +373,35 @@ def norm_collection(h):
             "creator": (h.get("creator") or {}).get("name") or "", "desc": plain_text(h.get("description"), 160)}
 
 
+def _review_replies(lst):
+    out = []
+    for r in (lst or [])[:3]:
+        u = r.get("creator") or r.get("user") or {}
+        out.append({"name": u.get("name") or "", "text": plain_text(r.get("content"), 600)})
+    return out
+
+
+def norm_review(h):
+    """One hit of comment-service/commentandrating: type 2 = print review (ratingItem), type 1 = comment."""
+    r, c = h.get("ratingItem"), h.get("comment")
+    if r:
+        u, inst = r.get("creator") or {}, r.get("instInfo") or {}
+        return {"kind": "review", "id": r.get("id"), "name": u.get("name") or "", "avatar": https(u.get("avatar")),
+                "uid": u.get("uid") or 0, "score": r.get("score") or 0, "date": (r.get("createTime") or "")[:10],
+                "text": plain_text(r.get("content"), 4000), "images": [https(i) for i in r.get("images") or [] if https(i)][:12],
+                "profile": inst.get("title") or "", "instance": r.get("instanceId") or 0, "printed": bool(r.get("successPrinted")),
+                "likes": r.get("likeCount") or 0, "replyCount": r.get("replyCount") or 0,
+                "replies": _review_replies(r.get("instRatingReply"))}
+    if c:
+        u = c.get("user") or {}
+        return {"kind": "comment", "id": c.get("id"), "name": u.get("name") or "", "avatar": https(u.get("avatar")),
+                "uid": u.get("uid") or 0, "score": 0, "date": (c.get("createTime") or "")[:10],
+                "text": plain_text(c.get("content"), 4000), "images": [https(i) for i in c.get("images") or [] if https(i)][:12],
+                "profile": "", "instance": 0, "printed": False, "likes": c.get("likeCount") or 0,
+                "replyCount": c.get("replyCount") or 0, "replies": _review_replies(c.get("commentReply"))}
+    return None
+
+
 CONTEST_STATUS = {1: "Coming soon", 2: "Open for entries", 3: "Ended", 4: "Judging"}
 
 
@@ -609,6 +643,24 @@ PAGE = r"""
   .desc img { max-width: 100%; height: auto; border-radius: 4px; }
   .desc table { border-collapse: collapse; } .desc td, .desc th { border: 1px solid var(--orca-border); padding: 3px 6px; }
   .tagrow .chip { margin: 2px 0; }
+  /* reviews */
+  .rvsum { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin: 6px 0 10px; }
+  .rvsum .big { font-size: 26px; font-weight: 600; }
+  .stars { color: #f5a623; letter-spacing: 1px; white-space: nowrap; }
+  .rv { display: flex; gap: 10px; border-bottom: 1px solid var(--orca-border); padding: 10px 0; }
+  .rv > img.av { width: 34px; height: 34px; border-radius: 50%; object-fit: cover; background: #8882; flex: none; }
+  .rv .rb { flex: 1; min-width: 0; }
+  .rv .rh { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .rv .rh b { cursor: pointer; } .rv .rh b:hover { color: var(--orca-accent); text-decoration: underline; }
+  .rv .rt { margin: 4px 0; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .rv .rimgs { display: flex; gap: 6px; flex-wrap: wrap; margin: 4px 0; }
+  .rv .rimgs img { width: 84px; height: 84px; object-fit: cover; border-radius: 4px; cursor: zoom-in; background: #8882; }
+  .rv .rrep { border-left: 2px solid var(--orca-border); padding-left: 8px; margin-top: 4px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #rvmore { text-align: center; padding: 12px; color: var(--orca-muted); }
+  #rvmore .err { color: #d9534f; }
+  #lb { position: fixed; inset: 0; z-index: 40; background: #000d; display: none; align-items: center; justify-content: center; cursor: zoom-out; }
+  #lb.show { display: flex; }
+  #lb img { max-width: 94vw; max-height: 92vh; object-fit: contain; }
   /* overlay */
   #ov { position: fixed; inset: 0; background: #0008; z-index: 20; display: none; align-items: center; justify-content: center; }
   #ov.show { display: flex; }
@@ -666,6 +718,7 @@ PAGE = r"""
 <div id="detail"><div class="dtop"><button class="quiet" id="dback">&larr; Back</button><span class="dt" id="dtitle"></span></div><div class="dbody" id="dbody"></div></div>
 <div id="ov"><div class="box" id="box"></div></div>
 <div id="toast"></div>
+<div id="lb"><img id="lbimg"></div>
 <script>
 (function () {
   var PERSONAL = ["following", "mycollections", "liked", "downloads"];
@@ -997,7 +1050,12 @@ PAGE = r"""
         '</div><div class="pa"><button class="popen" data-id="' + esc(p.id) + '">Open in Orca</button></div></div>';
     });
     h += '<h3 class="sec">Description</h3><div class="desc" id="ddesc">' + (d.summary || '<span class="small">No description.</span>') + '</div>';
+    h += '<h3 class="sec" id="rvsec">Reviews and comments</h3><div class="rvsum">' +
+      (s.rating ? '<span class="big">' + esc(s.rating) + '</span><span><span class="stars">' + stars(s.rating) + '</span><br><span class="small">' + num(s.ratingCount) + ' print ratings</span></span>'
+                : '<span class="small">No print ratings yet.</span>') +
+      '<span class="chips" id="rvtabs"></span></div><div id="rvlist"></div><div id="rvmore"></div>';
     b.innerHTML = h;
+    startReviews(d, "");
     // gallery
     var gi = 0;
     function pic(i) { gi = (i + pics.length) % pics.length; $("gimg").src = pics[gi]; if ($("gcnt")) $("gcnt").textContent = (gi + 1) + " / " + pics.length;
@@ -1032,12 +1090,67 @@ PAGE = r"""
   }
   $("dback").addEventListener("click", closeDetail);
   document.addEventListener("keydown", function (e) {
+    if ($("lb").className === "show") { if (e.key === "Escape") $("lb").click(); return; }
     if ($("ov").className === "show") return;
     if ($("detail").className === "show") {
       if (e.key === "Escape") closeDetail();
       else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && $("gprev")) $(e.key === "ArrowLeft" ? "gprev" : "gnext").click();
     }
   });
+  // ---------- reviews and comments (read only) ----------
+  var rv = null, rvSeq = 0;
+  function stars(x) { var n = Math.round(Number(x) || 0); n = Math.max(0, Math.min(5, n)); return "★★★★★".slice(0, n) + "☆☆☆☆☆".slice(0, 5 - n); }
+  function startReviews(d, kind) {
+    rv = {design: d.id, d: d, kind: kind, next: 0, hasMore: true, loading: false, count: 0, seq: ++rvSeq, counts: rv && rv.design === d.id ? rv.counts : null};
+    $("rvlist").innerHTML = ""; drawRvTabs(); loadReviews();
+  }
+  function drawRvTabs() {
+    var t = $("rvtabs"); if (!t || !rv) return; t.innerHTML = "";
+    var list = [["", "All"], ["2", "Print reviews"], ["1", "Comments"]];
+    t.appendChild(chipRow(list, rv.kind, function (k) { if (k !== rv.kind) startReviews(rv.d, k); }));
+  }
+  function loadReviews() {
+    if (!rv || rv.loading || !rv.hasMore) return;
+    rv.loading = true;
+    $("rvmore").innerHTML = '<span class="spin"></span>Loading reviews...';
+    orca.postMessage({cmd: "reviews", design: rv.design, kind: rv.kind, cursor: rv.next, rseq: rv.seq});
+  }
+  function renderReviews(m) {
+    if (!rv || m.rseq !== rv.seq || m.design !== detailFor) return;
+    rv.loading = false;
+    var more = $("rvmore");
+    if (m.error) { more.innerHTML = '<span class="err">' + esc(m.error) + '</span> <a class="link" id="rvretry">Try again</a>'; $("rvretry").addEventListener("click", loadReviews); return; }
+    if (!rv.counts) { rv.counts = {comments: m.comments || 0, ratings: m.ratings || 0}; drawRvTabs(); }
+    var list = $("rvlist");
+    (m.items || []).forEach(function (r) { list.appendChild(reviewRow(r)); rv.count++; });
+    rv.next = m.next; rv.hasMore = !!m.hasMore && (m.items || []).length > 0;
+    if (!rv.count) { more.innerHTML = rv.kind === "1" ? "No comments yet." : rv.kind === "2" ? "No print reviews yet." : "No reviews or comments yet."; return; }
+    if (rv.hasMore) {
+      var left = m.total ? m.total - rv.count : 0;
+      more.innerHTML = '<button class="quiet" id="rvload">Load more' + (left > 0 ? ' (' + num(left) + ' more)' : '') + '</button>';
+      $("rvload").addEventListener("click", loadReviews);
+    } else more.innerHTML = rv.count > 5 ? "That's all of them." : "";
+  }
+  function reviewRow(r) {
+    var e = el("div", "rv");
+    var tags = [];
+    if (r.kind === "review") tags.push('<span class="stars">' + stars(r.score) + '</span>');
+    else tags.push('<span class="badge inline">Comment</span>');
+    if (r.printed) tags.push('<span class="badge inline acc">Printed it</span>');
+    e.innerHTML = (r.avatar ? '<img class="av" loading="lazy" src="' + url(r.avatar) + '">' : '<img class="av">') + '<div class="rb">' +
+      '<div class="rh"><b>' + esc(r.name || "MakerWorld user") + '</b>' + tags.join("") + '<span class="small">' + esc(r.date) + '</span></div>' +
+      (r.profile ? '<div class="small">Print profile: ' + esc(r.profile) + '</div>' : '') +
+      (r.text ? '<div class="rt">' + esc(r.text) + '</div>' : '') +
+      (r.images.length ? '<div class="rimgs">' + r.images.map(function (u) { return '<img loading="lazy" src="' + url(u) + '">'; }).join("") + '</div>' : '') +
+      (r.likes ? '<span class="small">' + num(r.likes) + ' likes</span>' : '') +
+      r.replies.map(function (x) { return '<div class="rrep"><b>' + esc(x.name) + ':</b> ' + esc(x.text) + '</div>'; }).join("") +
+      (r.replyCount > r.replies.length ? '<div class="small" style="margin-top:2px">' + num(r.replyCount - r.replies.length) + ' more replies on MakerWorld</div>' : '') +
+      '</div>';
+    Array.prototype.forEach.call(e.querySelectorAll(".rimgs img"), function (im) { im.addEventListener("click", function () { $("lbimg").src = im.src; $("lb").className = "show"; }); });
+    var nb = e.querySelector(".rh b"); if (r.uid) nb.addEventListener("click", function () { closeDetail(); go({name: "designer", uid: r.uid, dname: r.name}, true); });
+    return e;
+  }
+  $("lb").addEventListener("click", function () { $("lb").className = ""; $("lbimg").src = ""; });
   // ---------- save to my collections ----------
   var inColl = {}, collsCache = null, picker = null;
   function collNames(ids) {
@@ -1188,6 +1301,7 @@ PAGE = r"""
     switch (m.type) {
       case "results": renderResults(m); break;
       case "detail": renderDetail(m); break;
+      case "reviews": renderReviews(m); break;
       case "config": cfg = m.config; var w = cfgWaiters; cfgWaiters = []; w.forEach(function (fn) { fn(cfg); }); break;
       case "navs": navs = m.navs; var w2 = navWaiters; navWaiters = []; w2.forEach(function (fn) { fn(navs); }); break;
       case "account": setAccount(m); if (m.closeLogin) closeOverlay(); if (m.toast) toast(m.toast); break;
@@ -1300,6 +1414,8 @@ class MakerWorldPage(orca.pages.PagesPluginCapabilityBase):
                     self._list(data)
                 elif cmd == "detail":
                     self._detail(data)
+                elif cmd == "reviews":
+                    self._reviews(data)
                 elif cmd == "config":
                     self._config()
                 elif cmd == "navs":
@@ -1324,6 +1440,9 @@ class MakerWorldPage(orca.pages.PagesPluginCapabilityBase):
                     self._post(type="results", seq=data.get("seq"), error="Unexpected problem: %s" % e)
                 elif cmd == "detail":
                     self._post(type="detail", design=data.get("design"), error="Unexpected problem: %s" % e)
+                elif cmd == "reviews":
+                    self._post(type="reviews", design=data.get("design"), rseq=data.get("rseq"), cursor=data.get("cursor") or 0,
+                               error="Unexpected problem: %s" % e)
                 else:
                     self._post(type="toast", text="Unexpected problem: %s" % e, error=True)
 
@@ -1644,6 +1763,23 @@ class MakerWorldPage(orca.pages.PagesPluginCapabilityBase):
         log("detail %s -> %s title=%r pics=%d profiles=%d desc=%d bytes msg=%d bytes" % (
             design, code, det["title"][:60], len(det["pictures"]), len(det["profiles"]), len(det["summary"]), size))
         self._post(type="detail", design=data.get("design"), detail=det)
+
+    # ---- reviews and comments (read only) ----
+    def _reviews(self, data):
+        design, cursor = int(data.get("design") or 0), int(data.get("cursor") or 0)
+        kind = str(data.get("kind") or "")          # "" = everything, "2" = print reviews (ratings), "1" = comments
+        params = {"designId": design, "offset": cursor, "limit": 20}
+        if kind in ("1", "2"):
+            params["type"] = kind
+        code, d = self._get("comment-service/commentandrating", params, "opt")
+        base = {"type": "reviews", "design": data.get("design"), "rseq": data.get("rseq"), "cursor": cursor}
+        if code != 200 or not isinstance(d, dict):
+            log("reviews %s %s -> %s %s" % (design, params, code, api_message(d)))
+            return self._post(error="Couldn't load reviews (%s): %s" % (code or "no connection", api_message(d)), **base)
+        res = self._paged(d, "hits", cursor, norm_review, limit=20)
+        res["items"] = [i for i in res["items"] if i]
+        log("reviews %s kind=%r cursor=%d -> %d items, total=%s more=%s" % (design, kind, cursor, len(res["items"]), res["total"], res["hasMore"]))
+        self._post(comments=d.get("commentCount") or 0, ratings=d.get("ratingCount") or 0, **base, **res)
 
     # ---- open: step 1, pick a print profile ----
     def _prepare(self, data):
