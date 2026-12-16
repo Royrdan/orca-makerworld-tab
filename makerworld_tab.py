@@ -3,9 +3,9 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "MakerWorld Tab"
-# description = "Browse MakerWorld (home feeds, categories, contests, curated collections, search with sort and filters, designers, your collections, likes and downloads) in its own tab and open a model's 3MF in OrcaSlicer."
+# description = "Browse MakerWorld (home feeds, categories, contests, curated collections, search with sort and filters, designers, your collections, likes and downloads) in its own tab, save any model to your own collections, and open a model's 3MF in OrcaSlicer."
 # author = "Royrdan"
-# version = "0.2.0"
+# version = "0.3.0"
 # ///
 """MakerWorld Tab.
 
@@ -29,6 +29,13 @@ Endpoints (all verified 2026-11-25 against makerworld.com/api/v1/):
             design-service/favorites-collections/tab, design-service/favorites/<id>/designs,
             design-service/published/<uid>/design, design-user-service/user/profile/<uid>, design-service/design/<id>
   category tree + sort/filter options: only in the /en/3d-models page's __NEXT_DATA__ (fetched once, cached).
+
+Collections (verified 2026-12-16 with a throwaway collection, sent to api.bambulab.com/v1/design-service/ with the
+Bearer token - the same calls on makerworld.com/api/v1/ need a browser CSRF cookie and hang without one):
+  GET  my/favorites/listlite                     -> {total, hits[{id, title, status 1=private 2=public, isDefault, designCnt}]}
+  GET  my/design/favoriteslist?designId=N        -> {designId, favoritesIds: [ids] | null}
+  PUT  my/design/favoriteslist {designId, favoritesIds}  sets the full list of collections holding the model
+  POST my/favorites {title, status, description, cover, tags, setAsDefault} -> {id, favorites}
 """
 import html as htmllib
 import json
@@ -48,7 +55,7 @@ from html.parser import HTMLParser
 
 import orca
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 DATA_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "OrcaSlicer")
 COOKIE_DB = os.path.join(DATA_DIR, "cache", "cloud_cookies.db")
 FALLBACK_DL_DIR = os.path.join(DATA_DIR, "makerworld_downloads")
@@ -192,6 +199,32 @@ def http_json(url, cookies=None):
         return 0, {"error": "network problem: %s" % e.reason}
     except (ValueError, OSError) as e:
         return 0, {"error": "bad answer: %s" % e}
+
+
+def http_send(method, url, token, body=None):
+    """Signed-in call with the Bearer token (used for collection reads and writes on api.bambulab.com)."""
+    headers = {"User-Agent": UA, "Accept": "application/json", "Authorization": "Bearer " + token}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            code, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        code, raw = e.code, e.read()
+    except urllib.error.URLError as e:
+        return 0, {"error": "network problem: %s" % e.reason}
+    except (ValueError, OSError) as e:
+        return 0, {"error": "bad answer: %s" % e}
+    try:
+        return code, json.loads(raw.decode("utf-8", "replace") or "{}")
+    except ValueError:
+        return code, {"error": raw.decode("utf-8", "replace")[:200]}
+
+
+COLL_API = BAMBU_API + "/v1/design-service/"
 
 
 def http_text(url, max_bytes=6 << 20):
@@ -500,7 +533,19 @@ PAGE = r"""
   .card .m { padding: 0 6px 6px; color: var(--orca-muted); font-size: 11px; }
   .card .m .by { cursor: pointer; }
   .card .m .by:hover { color: var(--orca-accent); text-decoration: underline; }
-  .card button.open { margin: 0 6px 6px; }
+  .card .acts { display: flex; gap: 6px; margin: 0 6px 6px; }
+  .card .acts button.open { flex: 1; }
+  .card .acts button.collect { white-space: nowrap; }
+  button.collect.in { color: var(--orca-accent); border-color: var(--orca-accent); }
+  /* collection picker */
+  .cpick { display: flex; flex-direction: column; gap: 4px; margin: 10px 0; max-height: 46vh; overflow: auto; }
+  .cpick label { display: flex; gap: 10px; align-items: center; border: 1px solid var(--orca-border); border-radius: 6px; padding: 7px 9px; cursor: pointer; }
+  .cpick label.on { border-color: var(--orca-accent); box-shadow: 0 0 0 1px var(--orca-accent) inset; }
+  .cpick label .cn { flex: 1; font-weight: 600; }
+  .cpick label .cn .small { font-weight: normal; }
+  .cnew { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; border-top: 1px solid var(--orca-border); padding-top: 10px; }
+  .cnew input[type=text] { flex: 1; min-width: 160px; }
+  .cnew label { color: var(--orca-muted); font-size: 12px; display: inline-flex; gap: 4px; align-items: center; }
   .badges { position: absolute; top: 6px; left: 6px; display: flex; gap: 4px; flex-wrap: wrap; pointer-events: none; }
   .badge { font-size: 10px; padding: 1px 6px; border-radius: 8px; background: #000a; color: #fff; }
   .badge.acc { background: var(--orca-accent); color: #fff; }
@@ -643,7 +688,7 @@ PAGE = r"""
   }
   // ---------- overlay ----------
   function overlay(html) { $("box").innerHTML = html; $("ov").className = "show"; }
-  function closeOverlay() { $("ov").className = ""; busy = false; }
+  function closeOverlay() { $("ov").className = ""; busy = false; picker = null; }
   function btns(list) {
     return '<div class="btns">' + list.map(function (b, i) {
       return '<button data-b="' + i + '"' + (b.quiet ? ' class="quiet"' : '') + '>' + esc(b.label) + '</button>'; }).join("") + '</div>';
@@ -848,8 +893,9 @@ PAGE = r"""
     var c = el("div", "card");
     c.innerHTML = badgeHtml(h) + '<img class="cv" loading="lazy" src="' + url(h.cover) + '"><div class="t">' + esc(h.title) + '</div>' +
       '<div class="m">' + (h.creator ? 'by <span class="by">' + esc(h.creator) + '</span> &middot; ' : '') + num(h.downloads) + ' downloads &middot; ' + num(h.likes) + ' likes</div>' +
-      '<button class="open">Open in Orca</button>';
+      '<div class="acts"><button class="open">Open in Orca</button>' + collectBtnHtml(h.id) + '</div>';
     function det() { openDetail(h.id, h.title); }
+    c.querySelector(".collect").addEventListener("click", function () { openCollect(h.id, h.title); });
     c.querySelector(".cv").addEventListener("click", det); c.querySelector(".t").addEventListener("click", det);
     var by = c.querySelector(".by"); if (by && h.uid) by.addEventListener("click", function () { go({name: "designer", uid: h.uid, dname: h.creator}, true); });
     c.querySelector(".open").addEventListener("click", function () { startOpen({design: h.id, title: h.title}); });
@@ -924,7 +970,7 @@ PAGE = r"""
       (d.license ? '<div class="row"><span class="lbl">License:</span> ' + esc(d.license) + '</div>' : '') +
       (d.categories.length ? '<div class="row"><span class="lbl">Category:</span> ' + d.categories.map(function (c) { return '<a class="link dcat" data-id="' + esc(c.id) + '">' + esc(c.name) + '</a>'; }).join(", ") + '</div>' : '') +
       (d.pickReason ? '<div class="row"><span class="lbl">Why staff picked it:</span> ' + esc(d.pickReason) + '</div>' : '') +
-      '<div class="row"><button id="dopen">Open in Orca</button> <span class="small">' + d.profiles.length + ' print profile' + (d.profiles.length === 1 ? '' : 's') + ' below</span></div>' +
+      '<div class="row"><button id="dopen">Open in Orca</button> ' + collectBtnHtml(d.id, true) + ' <span class="small">' + d.profiles.length + ' print profile' + (d.profiles.length === 1 ? '' : 's') + ' below</span></div>' +
       '</div></div>';
     if (d.tags.length) h += '<h3 class="sec">Tags</h3><div class="chips tagrow">' + d.tags.map(function (t) { return '<button class="chip dtag">' + esc(t) + '</button>'; }).join("") + '</div>';
     h += '<h3 class="sec">Print profiles (' + d.profiles.length + ')</h3>';
@@ -961,6 +1007,9 @@ PAGE = r"""
     $("ddes").addEventListener("click", function () { if (!d.creator.uid) return; closeDetail(); go({name: "designer", uid: d.creator.uid, dname: d.creator.name}, true); });
     Array.prototype.forEach.call(b.querySelectorAll(".dcat"), function (a) { a.addEventListener("click", function () { closeDetail(); go({name: "models", f: {cat: +a.dataset.id}}, true); }); });
     Array.prototype.forEach.call(b.querySelectorAll(".dtag"), function (a) { a.addEventListener("click", function () { closeDetail(); $("q").value = a.textContent; $("navsearch").style.display = "inline-block"; go({name: "search", q: a.textContent}); }); });
+    b.querySelector(".collect").addEventListener("click", function () { openCollect(d.id, d.title); });
+    // Show straight away whether this model is already in one of your collections.
+    if (signedIn && inColl[d.id] == null) orca.postMessage({cmd: "collinfo", design: d.id, quiet: true});
     $("dopen").addEventListener("click", function () {
       if (d.profiles.length > 1) showProfiles({design: d.id, title: d.title, profiles: d.profiles, selected: d.profiles[0].id});
       else if (d.profiles.length) openProfile(d, d.profiles[0].id);
@@ -989,6 +1038,109 @@ PAGE = r"""
       else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && $("gprev")) $(e.key === "ArrowLeft" ? "gprev" : "gnext").click();
     }
   });
+  // ---------- save to my collections ----------
+  var inColl = {}, collsCache = null, picker = null;
+  function collNames(ids) {
+    var by = {}; (collsCache || []).forEach(function (c) { by[c.id] = c.title; });
+    return (ids || []).map(function (i) { return by[i] || "a collection"; });
+  }
+  function collectLabel(id, big) {
+    var sel = inColl[id];
+    if (sel && sel.length) {
+      if (!big) return "★ Collected";
+      var n = collNames(sel).join(", "); return "★ In " + (n.length > 40 ? n.slice(0, 38) + "…" : n);
+    }
+    return big ? "☆ Save to collection" : "☆ Collect";
+  }
+  function collectBtnHtml(id, big) {
+    var sel = inColl[id];
+    return '<button class="quiet collect' + (sel && sel.length ? ' in' : '') + '" data-design="' + esc(id) + '" data-big="' + (big ? 1 : 0) +
+      '" title="Add this model to one or more of your MakerWorld collections">' + esc(collectLabel(id, big)) + '</button>';
+  }
+  function updateCollectBtns(id) {
+    Array.prototype.forEach.call(document.querySelectorAll('.collect[data-design="' + id + '"]'), function (b) {
+      b.textContent = collectLabel(id, b.dataset.big === "1"); b.classList.toggle("in", !!(inColl[id] && inColl[id].length)); });
+  }
+  function openCollect(id, title) {
+    if (!signedIn) { showLogin("Saving to your collections needs a MakerWorld sign-in. Sign in, then click Collect again."); return; }
+    if (busy) { toast("Still working on the last model - one at a time."); return; }
+    busy = true;
+    picker = {design: id, title: title || "", phase: "loading", sel: {}, cols: [], note: "", noteErr: false};
+    drawPicker();
+    orca.postMessage({cmd: "collinfo", design: id});
+  }
+  function drawPicker() {
+    var p = picker; if (!p) return;
+    var head = '<h3>Save to your collections</h3><div class="small">' + esc(p.title) + '</div>';
+    if (p.phase === "loading") {
+      var l0 = [{label: "Cancel", quiet: true, fn: closeOverlay}];
+      overlay(head + '<div class="msg"><span class="spin"></span>Loading your collections...</div>' + btns(l0)); wire(l0); return;
+    }
+    var rows = p.cols.map(function (c) {
+      var on = !!p.sel[c.id];
+      return '<label class="' + (on ? 'on' : '') + '"><input type="checkbox" data-id="' + esc(c.id) + '"' + (on ? ' checked' : '') + '>' +
+        '<span class="cn">' + esc(c.title) + ' <span class="small">' + num(c.count) + ' models' + (c.isDefault ? ' &middot; default' : '') +
+        ' &middot; ' + (c.private ? 'private' : 'public') + '</span></span></label>';
+    }).join("");
+    var list = [{label: "Cancel", quiet: true, fn: closeOverlay}, {label: "Save", fn: savePicker}];
+    overlay(head + '<div class="small" style="margin-top:6px">Tick every collection this model should be in. Untick to take it out.</div>' +
+      '<div class="cpick">' + (rows || '<div class="small">You have no collections yet - make one below.</div>') + '</div>' +
+      '<div class="cnew"><input type="text" id="cnewt" maxlength="32" placeholder="New collection name"><label><input type="checkbox" id="cnewp"> public</label>' +
+      '<button class="quiet" id="cnewb">+ New collection</button></div>' +
+      '<div class="msg' + (p.noteErr ? ' err' : (p.note ? ' ok' : '')) + '" id="cmsg">' + esc(p.note) + '</div>' + btns(list));
+    wire(list);
+    Array.prototype.forEach.call($("box").querySelectorAll(".cpick input"), function (cb) {
+      cb.addEventListener("change", function () { p.sel[cb.dataset.id] = cb.checked; cb.parentNode.className = cb.checked ? "on" : ""; });
+    });
+    $("cnewb").addEventListener("click", newCollection);
+    $("cnewt").addEventListener("keydown", function (e) { if (e.key === "Enter") newCollection(); });
+    if (p.phase === "saving") pickerBusy("Saving...");
+  }
+  function pickerBusy(text) {
+    Array.prototype.forEach.call($("box").querySelectorAll("button"), function (b) { b.disabled = true; });
+    $("cmsg").className = "msg"; $("cmsg").innerHTML = '<span class="spin"></span>' + esc(text);
+  }
+  function pickerNote(text, isErr) {
+    var p = picker; if (!p) return;
+    p.phase = "ready"; p.note = text; p.noteErr = !!isErr;
+    Array.prototype.forEach.call($("box").querySelectorAll("button"), function (b) { b.disabled = false; });
+    if ($("cmsg")) { $("cmsg").className = "msg " + (isErr ? "err" : "ok"); $("cmsg").textContent = text; }
+  }
+  function newCollection() {
+    var t = $("cnewt").value.trim();
+    if (!t) { pickerNote("Type a name for the new collection first.", true); return; }
+    picker.phase = "creating"; pickerBusy('Creating "' + t + '"...');
+    orca.postMessage({cmd: "collnew", design: picker.design, title: t, public: $("cnewp").checked});
+  }
+  function savePicker() {
+    var p = picker, ids = [];
+    for (var k in p.sel) if (p.sel[k]) ids.push(+k);
+    p.phase = "saving"; pickerBusy("Saving...");
+    orca.postMessage({cmd: "collsave", design: p.design, ids: ids});
+  }
+  function onColl(m) {
+    if (m.op === "info" && !m.error && !m.needLogin) { collsCache = m.collections; inColl[m.design] = m.selected; updateCollectBtns(m.design); }
+    if (m.op === "new" && m.collection && collsCache) collsCache.push(m.collection);
+    if (m.op === "save" && !m.error && !m.needLogin) {
+      inColl[m.design] = m.selected; updateCollectBtns(m.design);
+      var n = collNames(m.selected);
+      toast(m.selected.length ? "Saved to " + n.join(", ") + "." : "Removed from all your collections.");
+    }
+    var p = picker;
+    if (!p || p.design !== m.design) return;   // a quiet check from the details page, or the picker was closed
+    if (m.needLogin) { closeOverlay(); showLogin("Your MakerWorld sign-in has expired. Sign in, then click Collect again."); return; }
+    if (m.error) {
+      if (p.phase === "loading") { var l1 = [closeBtn]; overlay('<h3>Could not open your collections</h3><div class="msg err">' + esc(m.error) + '</div>' + btns(l1)); wire(l1); }
+      else pickerNote(m.error, true);
+      return;
+    }
+    if (m.op === "info") { if (p.phase !== "loading") return; p.cols = m.collections; p.sel = {}; m.selected.forEach(function (i) { p.sel[i] = true; }); p.phase = "ready"; drawPicker(); }
+    else if (m.op === "new") {
+      p.cols.push(m.collection); p.sel[m.collection.id] = true; p.phase = "ready";
+      p.note = 'Made "' + m.collection.title + '" and ticked it. Press Save to put the model in it.'; p.noteErr = false; drawPicker();
+    }
+    else if (m.op === "save") closeOverlay();
+  }
   // ---------- open flow ----------
   function startOpen(o) {
     if (busy) { toast("Still working on the last model - one at a time."); return; }
@@ -1048,6 +1200,7 @@ PAGE = r"""
       case "done": step("Opened in Orca", m.text, {cls: "ok", small: m.path, buttons: [closeBtn]}); busy = false; break;
       case "error": step(m.title || "Something went wrong", m.text, {cls: "err", buttons: [closeBtn]}); busy = false; break;
       case "toast": toast(m.text, m.error); break;
+      case "coll": onColl(m); break;
     }
   });
   // ---------- wiring ----------
@@ -1080,6 +1233,7 @@ class MakerWorldPage(orca.pages.PagesPluginCapabilityBase):
         super().__init__()
         self._q = queue.Queue()          # browse: lists, details, menus, sign-in
         self._oq = queue.Queue()         # open: prepare + download + hand-off
+        self._cq = queue.Queue()         # collections: which of mine hold a model, save, new collection
         self._workers = {}
         self._cancel = threading.Event()
         self._tfa_key = None
@@ -1112,6 +1266,9 @@ class MakerWorldPage(orca.pages.PagesPluginCapabilityBase):
             if cmd in ("prepare", "download"):
                 self._ensure_worker("open", self._oq)
                 self._oq.put(data)
+            elif cmd in ("collinfo", "collsave", "collnew"):
+                self._ensure_worker("coll", self._cq)
+                self._cq.put(data)
             else:
                 self._ensure_worker("browse", self._q)
                 self._q.put(data)
@@ -1155,9 +1312,13 @@ class MakerWorldPage(orca.pages.PagesPluginCapabilityBase):
                     self._login(data)
                 elif cmd == "signout":
                     self._signout()
+                elif cmd in ("collinfo", "collsave", "collnew"):
+                    self._coll(data)
             except Exception as e:
                 log("worker error\n" + traceback.format_exc())
-                if cmd in ("prepare", "download"):
+                if cmd in ("collinfo", "collsave", "collnew"):
+                    self._post(type="coll", op=cmd[4:], design=data.get("design"), error="Unexpected problem: %s" % e)
+                elif cmd in ("prepare", "download"):
                     self._post(type="error", text="Unexpected problem: %s" % e)
                 elif cmd == "list":
                     self._post(type="results", seq=data.get("seq"), error="Unexpected problem: %s" % e)
@@ -1231,6 +1392,75 @@ class MakerWorldPage(orca.pages.PagesPluginCapabilityBase):
             self._report_login(toast="Signed in to MakerWorld.", close_login=True)
         else:
             self._post(type="loginmsg", error=True, text="Sign-in failed: %s" % api_message(d))
+
+    # ---- collections (save a model into your own collections) ----
+    def _coll(self, data):
+        op = data["cmd"][4:]
+        design = int(data.get("design") or 0)
+        tok = saved_token()
+        if not tok:
+            return self._post(type="coll", op=op, design=design, needLogin=True)
+
+        def call(method, path, body=None):
+            code, d = http_send(method, COLL_API + path, tok, body)
+            log("coll %s %s -> %s %s" % (method, path.split("?")[0], code, json.dumps(d)[:160] if code != 200 else ""))
+            if code in (401, 403):
+                self._post(type="account", signedIn=False, expired=True, dlDir=DL_DIR)
+                raise NeedSignIn("expired")
+            return code, d
+
+        def fail(text):
+            self._post(type="coll", op=op, design=design, error=text)
+
+        def lite(h):
+            return {"id": h.get("id"), "title": h.get("title") or "Untitled", "count": h.get("designCnt") or 0,
+                    "isDefault": bool(h.get("isDefault")), "private": h.get("status") != 2}
+
+        try:
+            if op == "info":
+                cols, total, off = [], None, 0
+                while total is None or len(cols) < total:
+                    code, d = call("GET", "my/favorites/listlite?" + urllib.parse.urlencode({"limit": 100, "offset": off}))
+                    if code != 200 or not isinstance(d, dict):
+                        return fail("Could not load your collections (%s): %s" % (code or "no connection", api_message(d)))
+                    hits = d.get("hits") or []
+                    total = d.get("total") or 0
+                    cols += [lite(h) for h in hits]
+                    off += len(hits)
+                    if not hits:
+                        break
+                code, d = call("GET", "my/design/favoriteslist?designId=%d" % design)
+                if code != 200 or not isinstance(d, dict):
+                    return fail("Could not check which collections hold this model (%s): %s" % (code or "no connection", api_message(d)))
+                sel = [int(x) for x in d.get("favoritesIds") or []]
+                log("coll info design=%s: %d collections, in %s" % (design, len(cols), sel))
+                self._post(type="coll", op="info", design=design, collections=cols, selected=sel)
+            elif op == "save":
+                ids = sorted({int(x) for x in data.get("ids") or []})
+                code, d = call("PUT", "my/design/favoriteslist", {"designId": design, "favoritesIds": ids})
+                if code != 200:
+                    return fail("MakerWorld did not accept the change (%s): %s" % (code or "no connection", api_message(d)))
+                code, d = call("GET", "my/design/favoriteslist?designId=%d" % design)
+                now = sorted(int(x) for x in (d.get("favoritesIds") or [])) if code == 200 and isinstance(d, dict) else None
+                log("coll save design=%s wanted %s, MakerWorld now has %s" % (design, ids, now))
+                if now is not None and now != ids:
+                    return fail("MakerWorld saved something different from what you ticked. Open the list again to see where it is now.")
+                self._post(type="coll", op="save", design=design, selected=ids, verified=now is not None)
+            elif op == "new":
+                title = (data.get("title") or "").strip()[:32]
+                if not title:
+                    return fail("Type a name for the new collection first.")
+                status = 2 if data.get("public") else 1
+                code, d = call("POST", "my/favorites", {"title": title, "status": status, "description": "", "cover": "",
+                                                        "tags": [], "setAsDefault": False})
+                if code != 200 or not isinstance(d, dict) or not d.get("id"):
+                    return fail("Could not create the collection (%s): %s" % (code or "no connection", api_message(d)))
+                fav = d.get("favorites") or {}
+                col = lite({"id": d["id"], "title": fav.get("title") or title, "status": fav.get("status") or status})
+                log("coll new %r -> id %s" % (title, d["id"]))
+                self._post(type="coll", op="new", design=design, collection=col)
+        except NeedSignIn:
+            self._post(type="coll", op=op, design=design, needLogin=True)
 
     # ---- menus ----
     def _navs_cmd(self):
